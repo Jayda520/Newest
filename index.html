@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+  <title>Finger Task (auto dir + ZIP export)</title>
+  <style>
+    html, body { margin:0; padding:0; height:100%; overflow:hidden; background:#fff; }
+    #wrap { position:fixed; inset:0; touch-action:none; }
+    #canvas { width:100%; height:100%; display:block; }
+    #hud {
+      position:fixed; left:12px; top:12px;
+      font-family:system-ui, -apple-system, "PingFang SC", Arial;
+      font-size:16px; line-height:1.4; color:#111;
+      background:rgba(255,255,255,0.75);
+      padding:10px 12px; border-radius:10px;
+      border:1px solid rgba(0,0,0,0.08);
+      max-width: 92vw;
+    }
+    #btnRow { margin-top:8px; display:flex; gap:8px; flex-wrap:wrap; }
+    button { font-size:16px; padding:8px 12px; border-radius:10px; border:1px solid #ddd; background:#fafafa; }
+    button:active { transform:scale(0.99); }
+    .hint { font-size:13px; opacity:0.8; margin-top:6px; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="canvas"></canvas>
+    <div id="hud">
+      <div id="status">未开始</div>
+      <div id="status2"></div>
+      <div id="btnRow">
+        <button id="startBtn">开始</button>
+        <button id="downloadBtn" style="display:none;">下载数据ZIP</button>
+      </div>
+      <div class="hint" id="hint"></div>
+    </div>
+  </div>
+
+<script>
+(function(){
+  "use strict";
+
+  // ====== 参数 ======
+  var CFG = {
+    pid: "",
+    Fs: 75,
+
+    nTrials: 10,
+    startRadiusPx: 45,
+    startMovePx: 5,
+
+    cyclesTarget: 8,
+    reversalAmpPx: 60,
+    minReversalGapMs: 120,
+
+    requireContinuousHold: true,
+    itiMs: 500,
+
+    autoDirWindowMs: 200,
+    autoDirMinDxPx: 10
+  };
+
+  // ===== DOM =====
+  var canvas = document.getElementById("canvas");
+  var ctx = canvas.getContext("2d");
+  var statusEl = document.getElementById("status");
+  var status2El = document.getElementById("status2");
+  var hintEl = document.getElementById("hint");
+  var startBtn = document.getElementById("startBtn");
+  var downloadBtn = document.getElementById("downloadBtn");
+
+  function setStatus(a,b){
+    statusEl.textContent = a || "";
+    status2El.textContent = b || "";
+  }
+  function setStatus2(b){
+    status2El.textContent = b || "";
+  }
+  function setHint(s){ hintEl.textContent = s || ""; }
+
+  function nowMs(){ return (window.performance && performance.now) ? performance.now() : Date.now(); }
+  function sleep(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
+
+  function cx(){ return window.innerWidth / 2; }
+  function cy(){ return window.innerHeight / 2; }
+  function scrW(){ return window.innerWidth; }
+  function scrH(){ return window.innerHeight; }
+  function dpr(){ return window.devicePixelRatio || 1; }
+
+  function resize(){
+    var r = Math.max(1, dpr());
+    canvas.width = Math.floor(window.innerWidth * r);
+    canvas.height = Math.floor(window.innerHeight * r);
+    canvas.style.width = window.innerWidth + "px";
+    canvas.style.height = window.innerHeight + "px";
+    ctx.setTransform(r,0,0,r,0,0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  // ===== 绘制 =====
+  function drawFix(text){
+    ctx.clearRect(0,0,window.innerWidth, window.innerHeight);
+    var x = cx(), y = cy();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "#111";
+    ctx.beginPath();
+    ctx.moveTo(x-18, y); ctx.lineTo(x+18, y);
+    ctx.moveTo(x, y-18); ctx.lineTo(x, y+18);
+    ctx.stroke();
+
+    if (text){
+      ctx.fillStyle = "#111";
+      ctx.font = "22px system-ui, -apple-system, PingFang SC, Arial";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.fillText(text, x, y+34);
+    }
+  }
+  function clearKeepText(text){
+    ctx.clearRect(0,0,window.innerWidth, window.innerHeight);
+    if (text){
+      ctx.fillStyle = "#111";
+      ctx.font = "22px system-ui, -apple-system, PingFang SC, Arial";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      ctx.fillText(text, cx(), cy()+34);
+    }
+  }
+
+  // trial1固定左，trial2固定右，其余不提示
+  function fixedCueDirForTrial(i0){
+    if (i0 === 0) return "L";
+    if (i0 === 1) return "R";
+    return "";
+  }
+  function cueText(dir){
+    if (dir==="L") return "向左";
+    if (dir==="R") return "向右";
+    return "";
+  }
+  function dirSign(dir){
+    if (dir==="R") return +1;
+    if (dir==="L") return -1;
+    return 0;
+  }
+
+  function getPoint(e){
+    if (e.touches && e.touches.length){
+      return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    }
+    return { x: e.clientX, y: e.clientY };
+  }
+  function nearCenter(p){
+    var dx = p.x - cx();
+    var dy = p.y - cy();
+    return Math.sqrt(dx*dx + dy*dy) <= CFG.startRadiusPx;
+  }
+
+  // ===== 数据 =====
+  var rawRows = [];
+  var trialRows = [];
+
+  // ===== 统计 =====
+  function mean(arr){
+    if (!arr.length) return NaN;
+    var s=0;
+    for (var i=0;i<arr.length;i++) s += arr[i];
+    return s/arr.length;
+  }
+  function sdSample(arr){
+    var n = arr.length;
+    if (n < 2) return NaN;
+    var m = mean(arr);
+    var ss = 0;
+    for (var i=0;i<n;i++){
+      var d = arr[i]-m;
+      ss += d*d;
+    }
+    return Math.sqrt(ss/(n-1));
+  }
+
+  // ===== 状态 =====
+  var pid = CFG.pid;
+  var running = false;
+  var trialIndex = 0;
+  var trialActive = false;
+
+  var cueDir = "";
+  var cueTxt = "";
+
+  var expectedDir = "";
+  var expDirLocked = false;
+  var onsetX = null;
+  var onsetT = 0;
+
+  var penDown = 0;
+  var lastPos = {x:null,y:null};
+
+  var trialStartT = 0;
+  var moveOnsetT = 0;
+  var started = false;
+
+  // 周期计数
+  var prevX = null, prevT = null, prevVelSign = 0;
+  var anchorX = null, lastReversalT = 0;
+  var reversalCount = 0, cyclesDone = 0;
+
+  var sampler = null;
+  var resolveTrialDone = null;
+
+  function resetCycle(){
+    prevX = null; prevT = null; prevVelSign = 0;
+    anchorX = null; lastReversalT = 0;
+    reversalCount = 0; cyclesDone = 0;
+  }
+  function waitTrialDone(){
+    return new Promise(function(res){ resolveTrialDone = res; });
+  }
+
+  function tryAutoSetDir(tNow, xNow){
+    if (!started) return;
+    if (expDirLocked) return;
+    if (onsetX === null) return;
+
+    var dt = tNow - onsetT;
+    if (dt < 20) return;
+
+    if (dt > CFG.autoDirWindowMs) {
+      var dx = xNow - onsetX;
+      if (Math.abs(dx) >= 1) expectedDir = (dx < 0) ? "L" : "R";
+      else expectedDir = "";
+      expDirLocked = true;
+      return;
+    }
+
+    var dx2 = xNow - onsetX;
+    if (Math.abs(dx2) >= CFG.autoDirMinDxPx){
+      expectedDir = (dx2 < 0) ? "L" : "R";
+      expDirLocked = true;
+    }
+  }
+
+  function finalizeTrial(reason){
+    if (!trialActive) return;
+    trialActive = false;
+    if (sampler){ clearInterval(sampler); sampler = null; }
+
+    var tEnd = nowMs();
+
+    var xErr = [];
+    var xWrong = [];
+    var dirS = dirSign(expectedDir);
+
+    for (var i=0; i<rawRows.length; i++){
+      var r = rawRows[i];
+      if (r.pid !== pid) continue;
+      if (r.trial !== (trialIndex+1)) continue;
+      if (Number(r.started) !== 1) continue;
+
+      var xx = parseFloat(r.x);
+      if (!isFinite(xx)) continue;
+
+      var xe = xx - cx();
+      xErr.push(xe);
+
+      if (dirS !== 0 && (dirS * xe) < 0){
+        xWrong.push(xe);
+      }
+    }
+
+    var wrongProp = (xErr.length ? (xWrong.length / xErr.length) : NaN);
+    var wrongSD = sdSample(xWrong);
+    var wrongVAR = (isFinite(wrongSD) ? wrongSD*wrongSD : NaN);
+
+    trialRows.push({
+      pid: pid,
+      trial: trialIndex+1,
+      expectedDir: expectedDir || "",
+      fs_hz: CFG.Fs,
+      N_action: xErr.length,
+      wrongN: xWrong.length,
+      wrongProp: isFinite(wrongProp) ? wrongProp.toFixed(6) : "",
+      wrongSD: isFinite(wrongSD) ? wrongSD.toFixed(6) : "",
+      wrongVAR: isFinite(wrongVAR) ? wrongVAR.toFixed(6) : "",
+      cyclesDone: cyclesDone,
+      reversalCount: reversalCount,
+      durMs_fromTrialStart: trialStartT ? (tEnd - trialStartT).toFixed(3) : "",
+      durMs_fromMoveOnset: (started && moveOnsetT) ? (tEnd - moveOnsetT).toFixed(3) : "",
+      endReason: reason
+    });
+
+    if (typeof resolveTrialDone === "function"){
+      var r2 = resolveTrialDone; resolveTrialDone = null; r2();
+    }
+  }
+
+  function beginTrial(){
+    trialActive = true;
+
+    cueDir = fixedCueDirForTrial(trialIndex);
+    cueTxt = cueText(cueDir);
+
+    if (trialIndex === 0) expectedDir = "L";
+    else if (trialIndex === 1) expectedDir = "R";
+    else expectedDir = "";
+
+    expDirLocked = (trialIndex < 2);
+    onsetX = null; onsetT = 0;
+
+    penDown = 0;
+    lastPos = {x:null,y:null};
+
+    trialStartT = 0;
+    moveOnsetT = 0;
+    started = false;
+
+    resetCycle();
+
+    drawFix(cueTxt);
+    setStatus("Trial "+(trialIndex+1)+"/"+CFG.nTrials, "对准十字，移动≥"+CFG.startMovePx+"px 开始记录（十字消失）");
+
+    if (trialIndex >= 2){
+      setStatus2("方向自动判定，无需操作");
+      setHint("");
+    } else {
+      setStatus2("基线：按屏幕文字方向");
+      setHint("");
+    }
+  }
+
+  function startSampling(){
+    var dt = 1000 / CFG.Fs;
+    sampler = setInterval(function(){
+      if (!trialActive) return;
+      if (!trialStartT) return;
+
+      var tNow = nowMs();
+      var tFromTrialStart = tNow - trialStartT;
+      var tFromMoveOnset = (started && moveOnsetT) ? (tNow - moveOnsetT) : "";
+
+      var x="", y="", dist="";
+
+      if (lastPos.x !== null){
+        x = lastPos.x.toFixed(3);
+        y = lastPos.y.toFixed(3);
+
+        var dx0 = lastPos.x - cx();
+        var dy0 = lastPos.y - cy();
+        var d = Math.sqrt(dx0*dx0 + dy0*dy0);
+        dist = d.toFixed(3);
+
+        if (!started && penDown===1 && d >= CFG.startMovePx){
+          started = true;
+          moveOnsetT = tNow;
+
+          clearKeepText(cueTxt);
+
+          onsetX = lastPos.x;
+          onsetT = tNow;
+
+          if (trialIndex >= 2){
+            expectedDir = "";
+            expDirLocked = false;
+          }
+
+          anchorX = lastPos.x;
+          prevX = lastPos.x;
+          prevT = tNow;
+          prevVelSign = 0;
+
+          setStatus("Trial "+(trialIndex+1)+"/"+CFG.nTrials, "开始记录（十字已消失）");
+        }
+
+        if (trialIndex >= 2 && started && penDown===1){
+          tryAutoSetDir(tNow, lastPos.x);
+        }
+
+        if (started && penDown===1){
+          if (prevX !== null && prevT !== null){
+            var ddx = lastPos.x - prevX;
+            var velSign = 0;
+            if (ddx > 0.5) velSign = +1;
+            else if (ddx < -0.5) velSign = -1;
+
+            if (prevVelSign===0 && velSign!==0){
+              prevVelSign = velSign;
+            } else if (velSign!==0 && prevVelSign!==0 && velSign!==prevVelSign){
+              var amp = (anchorX===null) ? 0 : Math.abs(lastPos.x - anchorX);
+              var gap = tNow - lastReversalT;
+
+              if (amp >= CFG.reversalAmpPx && gap >= CFG.minReversalGapMs){
+                reversalCount += 1;
+                cyclesDone = Math.floor(reversalCount/2);
+
+                anchorX = lastPos.x;
+                lastReversalT = tNow;
+                prevVelSign = velSign;
+
+                setStatus2("周期 "+cyclesDone+"/"+CFG.cyclesTarget);
+
+                if (cyclesDone >= CFG.cyclesTarget){
+                  finalizeTrial("cyclesCompleted");
+                  return;
+                }
+              } else {
+                prevVelSign = velSign;
+              }
+            }
+
+            prevX = lastPos.x;
+            prevT = tNow;
+          } else {
+            prevX = lastPos.x;
+            prevT = tNow;
+          }
+        }
+      }
+
+      rawRows.push({
+        pid: pid,
+        trial: trialIndex+1,
+        expectedDir: expectedDir || "",
+        fs_hz: CFG.Fs,
+        screenW: scrW(),
+        screenH: scrH(),
+        dpr: dpr(),
+        centerX: cx().toFixed(3),
+        centerY: cy().toFixed(3),
+        t_from_trialStart_ms: tFromTrialStart.toFixed(3),
+        t_from_moveOnset_ms: (tFromMoveOnset==="" ? "" : tFromMoveOnset.toFixed(3)),
+        started: started ? 1 : 0,
+        penDown: penDown,
+        x: x, y: y,
+        distFromCenterPx: dist,
+        reversalCount: reversalCount,
+        cyclesDone: cyclesDone
+      });
+
+    }, dt);
+  }
+
+  // ===== 输入 =====
+  function onDown(e){
+    if (!running || !trialActive) return;
+    e.preventDefault();
+
+    var p = getPoint(e);
+    penDown = 1;
+    lastPos = {x:p.x, y:p.y};
+
+    if (!trialStartT){
+      if (!nearCenter(p)){
+        setStatus("Trial "+(trialIndex+1)+"/"+CFG.nTrials, "请先把笔尖放到十字附近再按下（半径 "+CFG.startRadiusPx+"px）");
+        penDown = 0;
+        return;
+      }
+      trialStartT = nowMs();
+    }
+  }
+  function onMove(e){
+    if (!running || !trialActive) return;
+    if (penDown!==1) return;
+    e.preventDefault();
+    var p = getPoint(e);
+    lastPos = {x:p.x, y:p.y};
+  }
+  function onUp(e){
+    if (!running || !trialActive) return;
+    e.preventDefault();
+    penDown = 0;
+
+    if (CFG.requireContinuousHold){
+      started = false;
+      moveOnsetT = 0;
+      resetCycle();
+
+      if (trialIndex >= 2){
+        expectedDir = "";
+        expDirLocked = false;
+        onsetX = null;
+        onsetT = 0;
+      }
+
+      drawFix(cueTxt);
+      setStatus("Trial "+(trialIndex+1)+"/"+CFG.nTrials, "抬手重置：回到十字，移动≥"+CFG.startMovePx+"px 开始记录");
+      setStatus2(trialIndex>=2 ? "方向自动判定，无需操作" : "基线：按屏幕文字方向");
+    }
+  }
+
+  canvas.addEventListener("touchstart", onDown, {passive:false});
+  canvas.addEventListener("touchmove", onMove, {passive:false});
+  canvas.addEventListener("touchend", onUp, {passive:false});
+  canvas.addEventListener("mousedown", onDown);
+  canvas.addEventListener("mousemove", onMove);
+  canvas.addEventListener("mouseup", onUp);
+
+  // ===== CSV & ZIP 导出（根治命名）=====
+  function toCSV(rows){
+    if (!rows.length) return "";
+    var cols = Object.keys(rows[0]);
+    function esc(v){
+      var s = (v===null || v===undefined) ? "" : String(v);
+      if (/[,"\n]/.test(s)) return '"' + s.replace(/"/g,'""') + '"';
+      return s;
+    }
+    var out = cols.join(",") + "\n";
+    for (var i=0;i<rows.length;i++){
+      var r = rows[i], line = [];
+      for (var j=0;j<cols.length;j++) line.push(esc(r[cols[j]]));
+      out += line.join(",") + "\n";
+    }
+    return out;
+  }
+
+  function pad2(n){ return (n<10 ? "0"+n : ""+n); }
+  function makeStampYYYYMMDD_HHMMSS(){
+    var d = new Date();
+    var y = d.getFullYear();
+    var m = pad2(d.getMonth()+1);
+    var dd = pad2(d.getDate());
+    var hh = pad2(d.getHours());
+    var mm = pad2(d.getMinutes());
+    var ss = pad2(d.getSeconds());
+    return ""+y+m+dd+"_"+hh+mm+ss;
+  }
+
+  function crc32(buf){
+    var table = crc32.table || (crc32.table = (function(){
+      var c, table = [];
+      for (var n=0;n<256;n++){
+        c = n;
+        for (var k=0;k<8;k++){
+          c = ((c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1));
+        }
+        table[n] = c >>> 0;
+      }
+      return table;
+    })());
+    var crc = 0 ^ (-1);
+    for (var i=0;i<buf.length;i++){
+      crc = (crc >>> 8) ^ table[(crc ^ buf[i]) & 0xFF];
+    }
+    return (crc ^ (-1)) >>> 0;
+  }
+
+  function strToU8(str){
+    if (window.TextEncoder) return new TextEncoder().encode(str);
+    var out = new Uint8Array(str.length);
+    for (var i=0;i<str.length;i++) out[i] = str.charCodeAt(i) & 255;
+    return out;
+  }
+  function u16(n){ return [n & 255, (n>>>8)&255]; }
+  function u32(n){ return [n & 255, (n>>>8)&255, (n>>>16)&255, (n>>>24)&255]; }
+
+  function concat(arrays){
+    var len = 0;
+    for (var i=0;i<arrays.length;i++) len += arrays[i].length;
+    var out = new Uint8Array(len);
+    var off = 0;
+    for (var j=0;j<arrays.length;j++){
+      out.set(arrays[j], off);
+      off += arrays[j].length;
+    }
+    return out;
+  }
+
+  function makeZip(files){
+    var localParts = [];
+    var centralParts = [];
+    var offset = 0;
+
+    for (var i=0;i<files.length;i++){
+      var nameU8 = strToU8(files[i].name);
+      var dataU8 = files[i].dataU8;
+
+      var crc = crc32(dataU8);
+      var size = dataU8.length;
+
+      var local = concat([
+        new Uint8Array([0x50,0x4b,0x03,0x04]),
+        new Uint8Array(u16(20)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u32(crc)),
+        new Uint8Array(u32(size)),
+        new Uint8Array(u32(size)),
+        new Uint8Array(u16(nameU8.length)),
+        new Uint8Array(u16(0)),
+        nameU8,
+        dataU8
+      ]);
+      localParts.push(local);
+
+      var central = concat([
+        new Uint8Array([0x50,0x4b,0x01,0x02]),
+        new Uint8Array(u16(20)),
+        new Uint8Array(u16(20)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u32(crc)),
+        new Uint8Array(u32(size)),
+        new Uint8Array(u32(size)),
+        new Uint8Array(u16(nameU8.length)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u16(0)),
+        new Uint8Array(u32(0)),
+        new Uint8Array(u32(offset)),
+        nameU8
+      ]);
+      centralParts.push(central);
+
+      offset += local.length;
+    }
+
+    var centralDir = concat(centralParts);
+    var centralOffset = offset;
+    var centralSize = centralDir.length;
+
+    var end = concat([
+      new Uint8Array([0x50,0x4b,0x05,0x06]),
+      new Uint8Array(u16(0)),
+      new Uint8Array(u16(0)),
+      new Uint8Array(u16(files.length)),
+      new Uint8Array(u16(files.length)),
+      new Uint8Array(u32(centralSize)),
+      new Uint8Array(u32(centralOffset)),
+      new Uint8Array(u16(0))
+    ]);
+
+    return concat([concat(localParts), centralDir, end]);
+  }
+
+  function downloadBlob(filename, blob){
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function downloadZipOnly(){
+    if (!rawRows.length){
+      setStatus("⚠️ RAW为空", "请先完成至少1个trial再下载");
+      return;
+    }
+    var stamp = makeStampYYYYMMDD_HHMMSS(); // ✅ 普通命名，不触发拦截
+    var rawCsv = toCSV(rawRows);
+    var sumCsv = toCSV(trialRows);
+
+    var safePid = (pid || "P").replace(/[^a-zA-Z0-9_]/g, "");
+    if (!safePid) safePid = "P";
+
+    var zipU8 = makeZip([
+      { name: "raw_"+safePid+"_"+stamp+".csv", dataU8: strToU8(rawCsv) },
+      { name: "summary_"+safePid+"_"+stamp+".csv", dataU8: strToU8(sumCsv) }
+    ]);
+
+    var blob = new Blob([zipU8], {type:"application/zip"});
+    downloadBlob("data_"+safePid+"_"+stamp+".zip", blob);
+  }
+
+  // ===== 主流程 =====
+  async function runExperiment(){
+    running = true;
+    startBtn.style.display = "none";
+    downloadBtn.style.display = "none";
+
+    for (trialIndex=0; trialIndex<CFG.nTrials; trialIndex++){
+      beginTrial();
+      startSampling();
+      await waitTrialDone();
+
+      setStatus("Trial "+(trialIndex+1)+"/"+CFG.nTrials+" 完成", "准备下一次...");
+      setStatus2("");
+      await sleep(CFG.itiMs);
+    }
+
+    running = false;
+    setStatus("✅ 实验结束", "RAW行数="+rawRows.length+"；Summary行数="+trialRows.length+"。点“下载数据ZIP”");
+    downloadBtn.style.display = "inline-block";
+  }
+
+  startBtn.addEventListener("click", function(){
+    try{
+      if (!pid){
+        var v = prompt("请输入被试编号 PID（可英文数字）:", "");
+        v = (v || "").trim();
+        pid = v ? v : ("P"+Math.floor(Math.random()*1e6));
+      }
+      drawFix("");
+      setStatus("准备中...", "");
+      setStatus2("");
+      setHint("");
+      runExperiment();
+    }catch(err){
+      setStatus("❌ 启动失败", String(err));
+      console.error(err);
+    }
+  });
+
+  downloadBtn.addEventListener("click", function(){
+    try{ downloadZipOnly(); }
+    catch(err){
+      setStatus("❌ 下载失败", String(err));
+      console.error(err);
+    }
+  });
+
+  drawFix("");
+})();
+</script>
+</body>
+</html>
